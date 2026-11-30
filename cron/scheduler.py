@@ -536,6 +536,7 @@ from cron.executions import (
     recover_interrupted_executions, settle_unstarted_execution, terminalize_dead_owner)
 from cron.scheduler_liveness import ExecutionProgressStamper, _inactivity_watchdog_loop
 from cron.scheduler_bookkeeping import _BoundedCronSessionDB, _classify_delivery_outcome
+from cron.fire_claim_loss import adopt_worker_fire_claim, record_discarded_result
 from cron.cancellation import (CancelRequest, _CancelEventLike, _CombinedCancelEvent, cancel_reason,
                                clear_cancel, finish_lost_execution,
                                run_job_unless_cancelled as _run_job_unless_cancelled)
@@ -1793,7 +1794,7 @@ def _init_cron_mcp_tools(job_id: str) -> None:
         # paths called discover_mcp_tools() at startup. Idempotent: subsequent ticks short-circuit on
         # already-connected servers inside register_mcp_servers(). Non-fatal on failure: a broken MCP server
         # shouldn't kill an otherwise-working cron job. See #4219.
-        from tools.mcp_tool_discovery import discover_mcp_tools
+        from tools.mcp.discovery import discover_mcp_tools
         _mcp_tools = discover_mcp_tools()
         if _mcp_tools:
             logger.info("Job '%s': %d MCP tool(s) available", job_id, len(_mcp_tools))
@@ -2345,7 +2346,7 @@ class _CronRunScope:
         # concurrent jobs); copy_context() carries it into the agent thread.
         self._non_dispatcher_token = enter_non_dispatcher_owned_context()
         # Each run is its own MCP spend "chat" (its approval session key is "" for every job).
-        from tools.mcp_tool_costs import bind_run
+        from tools.mcp.costs import bind_run
         self._spend_token = bind_run(self.task_id)
 
     def exit(self) -> None:
@@ -2359,7 +2360,7 @@ class _CronRunScope:
         if self._non_dispatcher_token is not None:
             exit_non_dispatcher_owned_context(self._non_dispatcher_token)
         if self._spend_token is not None:
-            from tools.mcp_tool_costs import unbind_run
+            from tools.mcp.costs import unbind_run
             unbind_run(self._spend_token)
         for name in _CRON_DELIVERY_VARS:
             self._var_map[name].set("")
@@ -2867,8 +2868,7 @@ def _record_fire_ownership_lost(
         )
         finish_execution(execution_id, success=False, error=_OWNERSHIP_LOST_INTERRUPTED)
     else:
-        finish_lost_execution(
-            execution_id, "Fire claim ownership lost; stale result was discarded.")
+        record_discarded_result(job, execution_id)
 
 
 def _compose_run_delivery(
@@ -3479,18 +3479,17 @@ def _wait_for_external_cron_worker_body(
         current = get_execution(execution_id)
         if current and current.get("status") in FIRER_FINISHED_STATES:
             return True
-        # If the adopted worker died without terminalizing, its owner is
-        # now provably gone. Recover to ``unknown`` rather than routing the
-        # exception through the pre-handoff dispatch-failure path, which
-        # would falsely assert that no side effect could have happened.
-        #
-        # Record the cause THIS waiter observed instead of letting the blanket
-        # sweep stamp "Scheduler restarted ...", and then RAISE: the sweep leaves
-        # the row terminal, so returning success here made run_one_job skip
-        # mark_job_run entirely and the job's fire claim outlived its lost
-        # execution, refusing the next manual fire with "Job is already being
-        # fired" (#128509). Raising routes the existing post-handoff bookkeeping
-        # instead: retire the claim and report the uncertain run, not a pre-dispatch failure.
+        from cron.scheduler_adoption import raise_if_never_adopted
+        from cron.scheduler_diagnostics import external_worker_stderr_tail
+
+        stderr_tail = external_worker_stderr_tail(stderr_path) if stderr_path is not None else ""
+        raise_if_never_adopted(current, returncode, stderr_tail)
+        # The adopted worker died without terminalizing: recover to ``unknown``, not the
+        # pre-handoff failure path (which would assert no side effect ran). Record the cause
+        # THIS waiter observed instead of the sweep's "Scheduler restarted ...", then RAISE:
+        # returning success skipped mark_job_run and the fire claim outlived its lost
+        # execution, refusing the next manual fire (#128509). The post-handoff bookkeeping
+        # retires the claim and reports the uncertain run.
         from cron.scheduler_worker_failure import external_worker_exited_reason
 
         reason = external_worker_exited_reason(returncode)
@@ -3501,11 +3500,6 @@ def _wait_for_external_cron_worker_body(
             current = get_execution(execution_id)
             if current and current.get("status") in FIRER_FINISHED_STATES:
                 return True
-        stderr_tail = ""
-        if stderr_path is not None:
-            from cron.scheduler_diagnostics import external_worker_stderr_tail
-
-            stderr_tail = external_worker_stderr_tail(stderr_path)
         raise RuntimeError(f"{reason}{stderr_tail}")
 
 
@@ -3521,10 +3515,14 @@ def _wait_for_external_cron_worker(
     handoff_files: tuple[Path, ...] = (),
     stderr_path: Optional[Path] = None,
 ) -> bool:
+    from cron.scheduler_adoption import WorkerNeverAdoptedError
+
     try:
         return _wait_for_external_cron_worker_body(
             process, execution_id=execution_id, stderr_path=stderr_path
         )
+    except WorkerNeverAdoptedError:
+        raise  # nothing ran: the dispatcher still owns the failure report
     except Exception as wait_error:
         raise _ExternalWorkerPostHandoffError(str(wait_error)) from wait_error
     finally:
@@ -3577,7 +3575,7 @@ def _launch_external_cron_worker(job: dict) -> bool:
     from agent.secret_scope import is_multiplex_active
     from cron.scheduler_provider import routed_profile_fire
     from tools.environments.local import build_subprocess_env, strip_launch_profile_env
-    from tools.process_registry import (
+    from gateway.systemd_scope import (
         restart_safe_gateway_child_argv,
         scoped_spawn_lost_user_bus,
         systemd_user_bus_env,
@@ -3743,7 +3741,7 @@ def _launch_external_cron_worker(job: dict) -> bool:
                 stderr_path=stderr_path,
             )
         returncode = process.poll()
-        if returncode is not None:
+        if returncode is not None and not ack_path.exists():  # acked, then exited: read the ack
             with _running_lock:
                 _restart_safe_waiter_job_ids.discard(_inflight_key(job_id))
             payload_path.unlink(missing_ok=True)
@@ -3812,7 +3810,7 @@ def _run_external_worker_payload(payload_path: Path, ack_path: Path) -> bool:
         set_multiplex_active,
         set_secret_scope,
     )
-    from cron.executions import adopt_claimed_execution
+    from cron.scheduler_adoption import adopt_with_retry
     from hermes_cli.env_loader import hydrate_profile_secret_sources
     from hermes_constants import (
         reset_hermes_home_override,
@@ -3843,7 +3841,7 @@ def _run_external_worker_payload(payload_path: Path, ack_path: Path) -> bool:
         GatewayStartupMixin._register_config_hooks(
             "Cron external worker: config hook registration failed", level=logging.WARNING)
         with use_cron_store(profile_home):
-            if adopt_claimed_execution(execution_id) is None:
+            if adopt_with_retry(execution_id) is None:
                 logger.error(
                     "Cron external worker refused execution %s: durable ownership "
                     "could not be established",
@@ -3852,12 +3850,9 @@ def _run_external_worker_payload(payload_path: Path, ack_path: Path) -> bool:
                 return False
             try:
                 ack_path.parent.mkdir(parents=True, exist_ok=True)
-                # Publish via write-to-temp + atomic rename. Writing ack_path in place
-                # (the old approach) let O_CREAT make the empty file visible to the
-                # scheduler's exists()-then-read polling loop before the JSON body was
-                # written, occasionally handing it a 0-byte file and a JSONDecodeError.
-                # os.replace() is a single atomic syscall on the same filesystem, so
-                # readers only ever see the file fully absent or fully written.
+                # Write-to-temp + atomic rename: an in-place write let O_CREAT expose an empty
+                # file to the scheduler's exists()-then-read poll (0-byte JSONDecodeError);
+                # os.replace() means readers see the file fully absent or fully written.
                 ack_tmp_path = ack_path.with_name(f"{ack_path.name}.tmp{os.getpid()}")
                 fd = os.open(ack_tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 try:
@@ -3874,6 +3869,9 @@ def _run_external_worker_payload(payload_path: Path, ack_path: Path) -> bool:
                     "Cron external worker could not publish ready acknowledgement for %s",
                     execution_id,
                 )
+                return False
+            # After the ack: a refusal settles the row, and the acknowledged waiter sees it finished.
+            if not adopt_worker_fire_claim(job, execution_id):  # liveness follows the worker
                 return False
             old_external_execution = os.environ.get("_HERMES_CRON_EXTERNAL_WORKER")
             os.environ["_HERMES_CRON_EXTERNAL_WORKER"] = execution_id
@@ -4151,10 +4149,10 @@ def _resolve_max_parallel_workers() -> Optional[int]:
 
 
 def _sweep_mcp_orphans() -> None:
-    """Reap MCP stdio orphans (only PIDs flagged by tools.mcp_tool._run_stdio's finally block);
+    """Reap MCP stdio orphans (only PIDs flagged by tools.mcp.client._run_stdio's finally block);
     run AFTER jobs finish so live sessions are never touched."""
     try:
-        from tools.mcp_tool_lifecycle import _kill_orphaned_mcp_children
+        from tools.mcp.lifecycle import _kill_orphaned_mcp_children
         _kill_orphaned_mcp_children()
     except Exception as _e:
         logger.debug("Post-tick MCP orphan cleanup failed: %s", _e)
